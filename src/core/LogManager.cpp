@@ -107,6 +107,18 @@ LogManager::LogManager()
         {"aether.radev2.codec", "RADE V2 codec",   "Codec core: start-up geometry, TX/RX callsign on the inline data channel, and end-of-over tail sizing"},
         {"aether.flex.waveform.rx", "Flex waveform RX", "Inbound data plane: UDP bind, stream ids, VITA-49 sequence gaps"},
         {"aether.flex.waveform.tx", "Flex waveform TX", "Transmit lifecycle: key, tail drain on the synthesized clock, and when it is safe to unkey"},
+        // The callsign/text channel. Its INFO line (the decoded callsign) was
+        // always visible, but the category was never registered, so upstream
+        // rade_text's own DEBUG diagnostics -- noise variance, and raw vs CODED
+        // BER per decode attempt -- could not be turned on at all. That is a
+        // direct measure of channel quality at the latent level, and its absence
+        // is why an on-air BER could not be extracted from the 2026-11-04 logs.
+        {"aether.radev2.text", "RADE V2 text", "Callsign/text channel: decoded callsigns at info; upstream rade_text noise-variance and raw/coded BER per decode at debug"},
+        // Symbol timing. Deliberately NOT part of "aether.flex.waveform.rx": that one
+        // carries the per-packet VITA sequence check, which emitted ~70 lines a
+        // second on a reordering path, so a QSO-length capture of timing data
+        // would be buried. Corrections are logged at info, the 1 Hz sweep at debug.
+        {"aether.radev2.timing", "RADE V2 timing", "Symbol-timing corrections (nin excursions), the delta_hat/delta_hat_g lag, frequency offset, AGC gain and the integrated Tx/Rx clock offset in ppm"},
         {"aether.smartlink",  "SmartLink",    "Auth0 login, TLS tunnel, WAN streaming"},
         // Label leads with TCI: TciServer.cpp owns most of this category's call sites.
         // Not split into aether.tci because filter rules and saved settings key off the

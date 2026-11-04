@@ -41,6 +41,14 @@ namespace AetherSDR {
 
 Q_LOGGING_CATEGORY(lcRadeV2Codec, "aether.radev2.codec")
 
+// Symbol-timing telemetry. A SEPARATE category on purpose, not folded into
+// "aether.radev2.rx": that one carries the per-packet VITA sequence check, which
+// on a reordering path emitted ~70 lines a SECOND (479 in a 7 s burst on
+// 2026-11-04). Anyone enabling timing telemetry for a QSO needs it to still be
+// readable afterwards, so the high-rate data plane and the event-rate timing
+// stream get their own switches.
+Q_LOGGING_CATEGORY(lcRadeV2Timing, "aether.radev2.timing")
+
 #ifdef HAVE_RADE_V2
 
 namespace {
@@ -187,6 +195,15 @@ bool RADEV2Engine::start() {
     m_textStaleAfterTx = false;
     m_stats  = Stats{};
 
+    // Read BEFORE any audio is fed: rade_rx_v2_init() leaves rx->nin at the
+    // nominal symbol length, so this is the baseline every later nin is
+    // compared against. Taken from the library, not hardcoded.
+    m_ninNominal       = rade_nin(m_rade);
+    m_lastCorrectionMs = -1;
+    m_lastTelemetryMs  = -1;
+    m_lastRxCallsign.clear();
+    m_telemetryClock.start();
+
     qCDebug(lcRadeV2Codec) << "started — n_features=" << rade_n_features_in_out(m_rade)
                       << "n_tx_out=" << rade_n_tx_out(m_rade)
                       << "nin=" << rade_nin(m_rade)
@@ -237,6 +254,16 @@ bool  RADEV2Engine::isSynced() const { return m_synced; }
 float RADEV2Engine::snrDb() const    { return m_snrDb; }
 
 RADEV2Engine::Stats RADEV2Engine::stats() const { return m_stats; }
+
+double RADEV2Engine::clockOffsetPpm() const {
+    // Needs a usable baseline: nominal captured, and enough steps that one
+    // correction (SYM_LEN/4 samples) is not the whole measurement. 250 steps is
+    // 5 s at 20 ms a step — below that the figure swings wildly, and reporting
+    // it would dress noise up as a precise number.
+    if (m_ninNominal <= 0 || m_stats.rxSteps < 250) return 0.0;
+    const double expected = double(m_stats.rxSteps) * double(m_ninNominal);
+    return 1.0e6 * (double(m_stats.rxNinTotal) - expected) / expected;
+}
 
 int RADEV2Engine::queuedTxSamples() const {
     return static_cast<int>(m_txOut24k.size());
@@ -331,6 +358,59 @@ void RADEV2Engine::onRxPassband(const std::vector<std::complex<float>>& block) {
         // eoo_out is V1's LDPC text payload; V2 carries its callsign inline
         // instead (§9.2), so there is nothing to collect from the EOO frame.
         const int nOut = rade_rx(m_rade, featOut.data(), &hasEoo, nullptr, rxIn.data());
+
+        // ─── Symbol-timing telemetry ─────────────────────────────────
+        // Sampled AFTER the step, so delta_hat reflects what this step did.
+        m_stats.rxSteps++;
+        m_stats.rxNinTotal += quint64(nin);
+
+        if (nin != m_ninNominal && m_ninNominal > 0) {
+            m_stats.rxTimingCorrections++;
+            const qint64 nowMs = m_telemetryClock.elapsed();
+            const qint64 sinceMs = (m_lastCorrectionMs < 0) ? -1 : nowMs - m_lastCorrectionMs;
+            m_lastCorrectionMs = nowMs;
+
+            // The interval is the measurement. A steady clock offset puts one
+            // correction every SYM_LEN/4 samples of accumulated drift, so
+            // ppm = 1e6 * (SYM_LEN/4) / (Fs * interval_s) — and a REGULAR
+            // interval that differs per station is the signature we are testing
+            // for. An irregular one refutes the clock-offset model outright.
+            struct rade_stats st;
+            rade_get_stats(m_rade, &st);
+            qCInfo(lcRadeV2Timing).nospace().noquote()
+                << "timing correction: nin=" << nin << " (nominal " << m_ninNominal
+                << "), interval=" << (sinceMs < 0 ? QStringLiteral("first")
+                                                   : QString::number(sinceMs / 1000.0, 'f', 2) + QStringLiteral(" s"))
+                << ", delta_hat=" << st.delta_hat << " delta_hat_g=" << st.delta_hat_g
+                << " (lag " << (st.delta_hat_g - st.delta_hat) << ")"
+                << ", snr=" << st.snr_est << " dB, foff=" << st.freq_offset << " Hz"
+                << ", ppm(nin)=" << QString::number(clockOffsetPpm(), 'f', 1)
+                << ", from=" << (m_lastRxCallsign.isEmpty() ? QStringLiteral("?")
+                                                            : m_lastRxCallsign);
+        }
+
+        // Periodic line at ~1 Hz. Per-step would be 50/s and unreadable; this
+        // exists so a session has a continuous record of delta_hat ramping
+        // BETWEEN corrections, which is what distinguishes a steady clock
+        // offset from a receiver hunting on noise.
+        {
+            const qint64 nowMs = m_telemetryClock.elapsed();
+            if (m_lastTelemetryMs < 0 || nowMs - m_lastTelemetryMs >= 1000) {
+                m_lastTelemetryMs = nowMs;
+                struct rade_stats st;
+                rade_get_stats(m_rade, &st);
+                qCDebug(lcRadeV2Timing).nospace().noquote()
+                    << "rx telemetry: sync=" << st.sync
+                    << " delta_hat=" << st.delta_hat << " delta_hat_g=" << st.delta_hat_g
+                    << " foff=" << st.freq_offset << " Hz gain=" << st.gain
+                    << " snr=" << st.snr_est << " dB"
+                    << " | corrections=" << m_stats.rxTimingCorrections
+                    << " steps=" << m_stats.rxSteps
+                    << " ppm(nin)=" << QString::number(clockOffsetPpm(), 'f', 1)
+                    << " from=" << (m_lastRxCallsign.isEmpty() ? QStringLiteral("?")
+                                                               : m_lastRxCallsign);
+            }
+        }
         if (nOut > 0) {
             m_stats.rxFramesDecoded++;
             m_rxFeatAccum.insert(m_rxFeatAccum.end(),
@@ -790,6 +870,12 @@ void RADEV2Engine::onTextRx(void* /*rt*/, const char* text, int length, void* st
     // also real evidence the link is still up, so it is not noise.
     qCDebug(lcRadeV2Text) << "rx text" << decoded;
 
+    // Kept so a timing-correction line can name the talker. The open question
+    // is whether the correction rate is a property of the STATION (its clock)
+    // rather than of the signal, and an unattributed interval series cannot
+    // answer that.
+    self->m_lastRxCallsign = decoded;
+
     // A CRC-8-validated LDPC(112,56) codeword, accepted only when belief
     // propagation converged AND the codeword won its rotation sweep uniquely.
     // That is a far stronger oracle than rade_sync(), which §7.1b showed stays
@@ -847,6 +933,7 @@ bool  RADEV2Engine::isActive() const { return false; }
 bool  RADEV2Engine::isSynced() const { return false; }
 float RADEV2Engine::snrDb() const    { return 0.0f; }
 RADEV2Engine::Stats RADEV2Engine::stats() const { return m_stats; }
+double RADEV2Engine::clockOffsetPpm() const { return 0.0; }
 int   RADEV2Engine::queuedTxSamples() const { return 0; }
 QString RADEV2Engine::versionString() { return {}; }
 

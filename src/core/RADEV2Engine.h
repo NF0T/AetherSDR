@@ -53,6 +53,7 @@
 
 #include <QByteArray>
 #include <QObject>
+#include <QElapsedTimer>
 #include <QString>
 
 #include "core/RadeV2Tap.h"
@@ -115,8 +116,35 @@ public:
         quint64 txTicks          = 0;   // clock ticks served
         quint64 txUnderruns      = 0;   // ticks served from an empty queue
         quint64 txTailSamples    = 0;   // 24 kHz samples queued by the EOO+flush
+
+        // ─── Symbol-timing telemetry ───────────────────────────────
+        //
+        // The receiver absorbs a Tx/Rx sample-clock difference by consuming
+        // SYM_LEN ± SYM_LEN/4 samples instead of SYM_LEN on the steps where its
+        // timing estimate leaves the acceptance window (rade_rx_v2.c,
+        // adjust_timing()). Each of those realignments also rotates Ry_smooth,
+        // from which the SNR estimate is derived — which is why a timing
+        // correction and a brief SNR excursion arrive together.
+        //
+        // Nothing observed these before: they are not sync losses, so no log
+        // line and no counter existed, and an operator-audible glitch at a
+        // regular cadence had no corresponding event anywhere in the record.
+        quint64 rxSteps            = 0;  // rade_rx() calls, correction or not
+        quint64 rxNinTotal         = 0;  // sum of nin consumed — the drift integral
+        quint64 rxTimingCorrections = 0; // steps where nin != nominal
     };
     Stats stats() const;
+
+    // Tx/Rx sample-clock offset in ppm, integrated from the nin stream:
+    //   1e6 * (sum(nin) - steps*nominal) / (steps*nominal)
+    // Positive means we consume MORE samples per symbol than nominal. This is
+    // the same quantity rade_c PR #28's rade_clock_offset_ppm() reports from
+    // the PI loop's integrator, derived independently — so when that lands the
+    // two are a cross-check on each other, SIGN INCLUDED (the sign convention
+    // here is ours and has not been reconciled with upstream's yet).
+    //
+    // Needs a few seconds of sync to mean anything; returns 0 before that.
+    double clockOffsetPpm() const;
 
     // 24 kHz samples still waiting for a clock tick. The tail is complete when
     // this reaches zero after endTx().
@@ -288,6 +316,20 @@ private:
 
     bool  m_synced = false;
     float m_snrDb  = 0.0f;
+
+    // Nominal samples per rade_rx() step, read from rade_nin() in start()
+    // BEFORE any audio is fed. rade_rx_v2_init() sets rx->nin = RADE_V2_SYM_LEN,
+    // so that first read is the nominal value — taken from the library rather
+    // than hardcoded as 160, which would silently rot if the geometry changed.
+    int    m_ninNominal = 0;
+    qint64 m_lastCorrectionMs = -1;   // for the interval between corrections
+    qint64 m_lastTelemetryMs  = -1;   // 1 Hz throttle for the periodic line
+    QElapsedTimer m_telemetryClock;
+
+    // Last callsign the far end sent, so a correction line can be attributed
+    // to a talker. The whole question is whether the correction rate differs
+    // per station; an unattributed interval series cannot answer it.
+    QString m_lastRxCallsign;
 
     // Gain applied to transmitted modem audio (1.0 = what rade_tx produces).
     // See start() — set from AETHER_RADE_V2_TX_PEAK_DBFS.
