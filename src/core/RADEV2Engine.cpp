@@ -399,10 +399,38 @@ void RADEV2Engine::onRxPassband(const std::vector<std::complex<float>>& block) {
                 m_lastTelemetryMs = nowMs;
                 struct rade_stats st;
                 rade_get_stats(m_rade, &st);
+
+                // Input level, in dB relative to the AGC's target RMS. The AGC
+                // multiplies the input by `gain` to reach a fixed target, so
+                // -20*log10(gain) IS a calibrated relative level meter. It is
+                // arithmetic on the sample stream, not a DSP estimate, which
+                // makes it the series to trust whenever the SNR estimate is
+                // itself in question.
+                //
+                // Decomposing it with the SNR separates the only two mechanisms
+                // that can move the level, which is the entire point:
+                //     total = signal + noise
+                //     noise = total - 10*log10(1 + 10^(snr/10))
+                //
+                // A fade OUT ON THE RF PATH drops `sig` and leaves `nf` flat.
+                // Anything inside our own receive chain -- attenuation, a gain
+                // bug, a dropped buffer, the radio's own slice AGC -- scales
+                // signal and noise together, moving BOTH by the same amount
+                // while leaving the SNR untouched. Logging nf beside level is
+                // therefore the control: it tells the two apart from a single
+                // over, with no post-hoc analysis and no second capture.
+                const double levelDb = (st.gain > 0.0f)
+                                           ? -20.0 * std::log10(double(st.gain))
+                                           : 0.0;
+                const double nfDb =
+                    levelDb - 10.0 * std::log10(1.0 + std::pow(10.0, double(st.snr_est) / 10.0));
+
                 qCDebug(lcRadeV2Timing).nospace().noquote()
                     << "rx telemetry: sync=" << st.sync
                     << " delta_hat=" << st.delta_hat << " delta_hat_g=" << st.delta_hat_g
                     << " foff=" << st.freq_offset << " Hz gain=" << st.gain
+                    << " level=" << QString::number(levelDb, 'f', 1) << " dBr"
+                    << " nf=" << QString::number(nfDb, 'f', 1) << " dBr"
                     << " snr=" << st.snr_est << " dB"
                     << " | corrections=" << m_stats.rxTimingCorrections
                     << " steps=" << m_stats.rxSteps
