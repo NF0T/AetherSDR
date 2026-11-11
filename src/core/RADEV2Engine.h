@@ -335,6 +335,11 @@ private:
     // See start() — set from AETHER_RADE_V2_TX_PEAK_DBFS.
     float m_txGain = 1.0f;
 
+    // AETHER_RADE_V2_RX_REAL: feed rade_rx() a REAL signal (imag = 0) instead
+    // of our analytic I+jQ, matching upstream's reference receiver. Read once
+    // at start(); see the derivation at the feed site in RADEV2Engine.cpp.
+    bool m_rxFeedReal = false;
+
     Stats m_stats;
 
     // Bench WAV taps along the chain; compiles to nothing without

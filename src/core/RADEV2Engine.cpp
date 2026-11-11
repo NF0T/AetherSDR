@@ -183,6 +183,16 @@ bool RADEV2Engine::start() {
         }
     }
 
+    // AETHER_RADE_V2_RX_REAL: feed rade_rx() a REAL signal, as upstream's own
+    // reference receiver does, instead of our analytic I+jQ. See the feed site
+    // in rxAudio() for why the two are not interchangeable.
+    m_rxFeedReal = qEnvironmentVariableIsSet("AETHER_RADE_V2_RX_REAL")
+                   && qEnvironmentVariable("AETHER_RADE_V2_RX_REAL") != QLatin1String("0");
+    qCInfo(lcRadeV2Codec).nospace()
+        << "rx input shape: "
+        << (m_rxFeedReal ? "REAL (imag=0, matches upstream rade_rx_wav.c)"
+                         : "ANALYTIC (I+jQ, AetherSDR default)");
+
     m_rxAccumI.clear();
     m_rxAccumQ.clear();
     m_rxFeatAccum.clear();
@@ -347,9 +357,27 @@ void RADEV2Engine::onRxPassband(const std::vector<std::complex<float>>& block) {
         // RadeV2RxAgc reproduced the memoryless shape — the one upstream replaced —
         // so it is deleted rather than carried forward. Two cascaded +/-20 dB
         // normalisers is not twice as good; it moves the operating point.
+        // Upstream's reference receiver (rade_c src/rade_rx_wav.c) feeds
+        // rade_rx() a REAL signal — `iq[i].imag = 0.0f` — reasoning that the
+        // negative-frequency mirror of a real signal "is rejected by the OFDM
+        // correlators, so no Hilbert transform is needed". We feed a genuine
+        // analytic signal instead. Both are right about the mirror, but they
+        // are NOT the same level: for identical off-air audio an analytic
+        // signal carries twice the power of the real one (x^2 + H{x}^2 vs
+        // x^2), and the library's AGC measures real*real + imag*imag
+        // (rade_rx_v2.c:379). So we present +3 dB, get scaled 3 dB further
+        // down than the reference path, and hand the demodulator carriers a
+        // factor sqrt(2) hot. rade_api.h:209 is explicit that the AGC is a
+        // +/-20 dB trim around a NOMINAL input level rather than a free
+        // normaliser, and that "decode quality is sensitive to input level" —
+        // so a standing offset from the reference operating point is worth
+        // being able to remove without a rebuild.
+        //
+        // NOT yet measured: whether the offset survives to the latent decoder
+        // or is renormalised downstream. This knob is how we find out.
         for (int k = 0; k < nin; ++k) {
             rxIn[size_t(k)].real = m_rxAccumI[size_t(k)];
-            rxIn[size_t(k)].imag = m_rxAccumQ[size_t(k)];
+            rxIn[size_t(k)].imag = m_rxFeedReal ? 0.0f : m_rxAccumQ[size_t(k)];
         }
         m_rxAccumI.erase(m_rxAccumI.begin(), m_rxAccumI.begin() + nin);
         m_rxAccumQ.erase(m_rxAccumQ.begin(), m_rxAccumQ.begin() + nin);
