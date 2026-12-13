@@ -201,6 +201,25 @@ struct Result {
     double firstSyncSec = -1.0;
     double firstEooSec = -1.0;
 
+    // rade_mistune(), sampled only on blocks where the receiver is NOT synced.
+    // That restriction is the whole point: it reports a DIRECTION while an
+    // offset of roughly 31.25 to 94 Hz is holding sync off, and returns 0 once
+    // sync is achieved. On a recording that never decodes this is the cheapest
+    // answer to "which way do I retune?" available — it replaces a --sweep for
+    // offsets inside the detected band, and unlike sync count it cannot be
+    // fooled the way §10.13 measured sync being fooled.
+    int mistuneHigh = 0;              // blocks reporting "too high in audio freq"
+    int mistuneLow  = 0;              // blocks reporting "too low"
+    int unsyncedBlocks = 0;           // denominator for the two above
+
+    // rade_clock_offset_ppm(), sampled while synced. Upstream holds the value
+    // after sync is lost and resets it on the next acquisition, so the last
+    // sample of a run is the settled figure for that run. Needs ~30 s of sync
+    // to settle; a short over reports an unsettled number, which is why the
+    // synced-block count is printed next to it rather than the ppm alone.
+    float clockPpm = 0.0f;
+    bool  clockPpmValid = false;
+
     int rawSymbols = 0;                       // inline-channel symbols seen
     std::vector<TextHit> texts;               // CRC-validated frames
     std::vector<float>   speech16k;           // only when --out-wav
@@ -336,14 +355,23 @@ Result decode(const std::vector<float>& x, int rate, double shiftHz, bool verbos
             r.snrSum += snr;
             r.snrCount++;
             r.lastFreqOffset = float(rade_freq_offset(rade));
+            r.clockPpm = float(rade_clock_offset_ppm(rade));
+            r.clockPpmValid = true;
             if (!wasSynced) {
                 if (r.firstSyncSec < 0) r.firstSyncSec = tSec;
                 if (verbose)
                     printf("  %7.2f s  SYNC acquired   snr %6.1f dB  foff %6.1f Hz\n",
                            tSec, snr, r.lastFreqOffset);
             }
-        } else if (wasSynced && verbose) {
-            printf("  %7.2f s  sync lost\n", tSec);
+        } else {
+            // Only meaningful here. rade_mistune() returns 0 while in sync, so
+            // sampling it on synced blocks would dilute the ratio with zeros
+            // that mean "not applicable" rather than "correctly tuned".
+            r.unsyncedBlocks++;
+            const int m = rade_mistune(rade);
+            if (m > 0)      r.mistuneHigh++;
+            else if (m < 0) r.mistuneLow++;
+            if (wasSynced && verbose) printf("  %7.2f s  sync lost\n", tSec);
         }
         wasSynced = synced;
 
@@ -363,6 +391,41 @@ void report(const char* label, const Result& r) {
     printf("  %-14s sync %5d blk  frames %5d  EOO %2d  TEXT %2d  SNR best %6.1f mean %6.1f  foff %6.1f Hz\n",
            label, r.syncedBlocks, r.decodedFrames, r.eooEvents, int(r.texts.size()),
            r.snrCount ? r.bestSnr : 0.0f, meanSnr, r.lastFreqOffset);
+
+    // Second line, and only when there is something to say. Both figures come
+    // from diagnostics added upstream in 79e3374f; neither existed when the
+    // stutter investigation started, and both answer questions the first line
+    // cannot.
+    if (r.clockPpmValid) {
+        printf("  %-14s clock offset %+6.1f ppm (from the Rx timing loop; "
+               "settles ~30 s after acquisition, %d synced blk = %.1f s here)\n",
+               "", double(r.clockPpm), r.syncedBlocks,
+               double(r.syncedBlocks) * 0.02);
+    }
+    // Reported in AUDIO-frequency terms, which is what rade_mistune() actually
+    // measures, and deliberately WITHOUT a "turn the VFO this way" instruction.
+    // The VFO direction is sideband-dependent and inverts between them: on USB
+    // audio = RF - VFO, so a signal sitting HIGH in the audio passband needs the
+    // VFO moved UP to bring it down, and on LSB the opposite. An indicator that
+    // names a VFO direction is therefore wrong half the time, and wrong in the
+    // confident-sounding way an operator would act on. State the measurement;
+    // let the caller, who knows the sideband, pick the direction.
+    const int mistuned = r.mistuneHigh + r.mistuneLow;
+    if (mistuned > 0) {
+        const bool high = r.mistuneHigh >= r.mistuneLow;
+        printf("  %-14s MISTUNE: %d of %d unsynced blk place the signal 30-90 Hz "
+               "too %s IN THE AUDIO PASSBAND (high=%d low=%d)\n",
+               "", mistuned, r.unsyncedBlocks, high ? "HIGH" : "LOW",
+               r.mistuneHigh, r.mistuneLow);
+    } else if (r.unsyncedBlocks > 0 && r.syncedBlocks == 0) {
+        // The informative negative. No sync AND no mistune verdict means the
+        // offset is not in the 31-94 Hz band the detector covers: either under
+        // ~31 Hz (so tuning is not what is stopping it) or beyond ~94 Hz (out
+        // of detection range entirely, where --sweep is still the only tool).
+        printf("  %-14s no sync and no mistune verdict in %d blk — offset is "
+               "NOT in the detectable 31-94 Hz band; try --sweep\n",
+               "", r.unsyncedBlocks);
+    }
 }
 
 // Distinct callsigns, in first-seen order, with how many copies validated.

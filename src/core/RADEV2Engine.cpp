@@ -67,6 +67,24 @@ constexpr int kFeaturesPerFrame = RADE_SPEECH_NB_FEATURES;
 
 int msAt24k(int samples) { return samples * 1000 / RADEV2Engine::kWaveformRateHz; }
 
+// rade_mistune() is a THREE-state indicator and its zero is overloaded: 0 means
+// "no signal, OR in sync, OR not enough evidence yet" (rade_api.h:196-203), not
+// "correctly tuned". Spelling the states out in the log keeps that ambiguity
+// visible instead of printing a bare 0 that reads like a measurement.
+//
+// Scope, because it is narrower than it first appears: V2's CP autocorrelation
+// acquires only within +/-31.25 Hz, and this reports a DIRECTION only while an
+// offset between roughly 31.25 and 94 Hz is holding sync off. Once the receiver
+// syncs it returns 0 — so it CANNOT confirm or refute a sync achieved one
+// carrier away on an aliased estimate, which is the wrong-carrier hypothesis.
+// It answers a different, still useful question: when sync drops out mid-over,
+// was the signal simply mistuned at that moment?
+const char* mistuneLabel(int m) {
+    if (m > 0) return "HIGH(>31Hz)";
+    if (m < 0) return "LOW(<-31Hz)";
+    return "-";
+}
+
 }  // namespace
 
 RADEV2Engine::RADEV2Engine(QObject* parent) : QObject(parent) {}
@@ -379,6 +397,39 @@ void RADEV2Engine::onRxPassband(const std::vector<std::complex<float>>& block) {
             rxIn[size_t(k)].real = m_rxAccumI[size_t(k)];
             rxIn[size_t(k)].imag = m_rxFeedReal ? 0.0f : m_rxAccumQ[size_t(k)];
         }
+
+        // Mirror of the non-finite input guard upstream added in 79e3374f
+        // (rade_rx_v2.c, rade_rx_v2_process()). It tests the block energy and,
+        // if it is NaN or Inf, substitutes silence and bumps
+        // rade_rx_v2_state::n_nonfinite — which is private and has NO accessor
+        // in rade_api.h. Rather than patch the vendored tree to expose it and
+        // grow the delta set we just re-derived, run the IDENTICAL test here:
+        // same formula, same block, on our side of the call. One pass over 160
+        // samples, and the vendor delta set stays as it is.
+        //
+        // This is a control on OUR feed, not on the library. A single NaN
+        // reaching the AGC and BPF IIR states wedges the receiver permanently,
+        // and before the guard existed that is exactly how it would have
+        // presented: sync lost and never regained, no error, no clue. If this
+        // counter stays 0 across a stuttering over, non-finite input is ruled
+        // out as the mechanism and upstream's new guard is a no-op for us.
+        {
+            float blockEnergy = 0.0f;
+            for (int k = 0; k < nin; ++k)
+                blockEnergy += rxIn[size_t(k)].real * rxIn[size_t(k)].real
+                             + rxIn[size_t(k)].imag * rxIn[size_t(k)].imag;
+            if (!std::isfinite(blockEnergy)) {
+                if (m_stats.rxNonFiniteBlocks == 0) {
+                    qCWarning(lcRadeV2Codec).nospace()
+                        << "non-finite RX block at step " << m_stats.rxSteps
+                        << " (nin=" << nin
+                        << "): upstream's guard substitutes silence. Logged once;"
+                        << " the running count is in the timing telemetry line.";
+                }
+                m_stats.rxNonFiniteBlocks++;
+            }
+        }
+
         m_rxAccumI.erase(m_rxAccumI.begin(), m_rxAccumI.begin() + nin);
         m_rxAccumQ.erase(m_rxAccumQ.begin(), m_rxAccumQ.begin() + nin);
 
@@ -413,6 +464,8 @@ void RADEV2Engine::onRxPassband(const std::vector<std::complex<float>>& block) {
                 << " (lag " << (st.delta_hat_g - st.delta_hat) << ")"
                 << ", snr=" << st.snr_est << " dB, foff=" << st.freq_offset << " Hz"
                 << ", ppm(nin)=" << QString::number(clockOffsetPpm(), 'f', 1)
+                << " ppm(rade)="
+                << QString::number(double(rade_clock_offset_ppm(m_rade)), 'f', 1)
                 << ", from=" << (m_lastRxCallsign.isEmpty() ? QStringLiteral("?")
                                                             : m_lastRxCallsign);
         }
@@ -463,6 +516,10 @@ void RADEV2Engine::onRxPassband(const std::vector<std::complex<float>>& block) {
                     << " | corrections=" << m_stats.rxTimingCorrections
                     << " steps=" << m_stats.rxSteps
                     << " ppm(nin)=" << QString::number(clockOffsetPpm(), 'f', 1)
+                    << " ppm(rade)="
+                    << QString::number(double(rade_clock_offset_ppm(m_rade)), 'f', 1)
+                    << " mistune=" << mistuneLabel(rade_mistune(m_rade))
+                    << " nonfinite=" << m_stats.rxNonFiniteBlocks
                     << " from=" << (m_lastRxCallsign.isEmpty() ? QStringLiteral("?")
                                                                : m_lastRxCallsign);
             }

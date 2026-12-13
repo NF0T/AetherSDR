@@ -132,6 +132,11 @@ public:
         quint64 rxSteps            = 0;  // rade_rx() calls, correction or not
         quint64 rxNinTotal         = 0;  // sum of nin consumed — the drift integral
         quint64 rxTimingCorrections = 0; // steps where nin != nominal
+
+        // Blocks whose energy was NaN or Inf on OUR side of rade_rx(). Mirrors
+        // the guard upstream added in 79e3374f, which counts the same event in
+        // a private struct with no accessor. See the computation site.
+        quint64 rxNonFiniteBlocks  = 0;
     };
     Stats stats() const;
 
@@ -139,9 +144,22 @@ public:
     //   1e6 * (sum(nin) - steps*nominal) / (steps*nominal)
     // Positive means we consume MORE samples per symbol than nominal. This is
     // the same quantity rade_c PR #28's rade_clock_offset_ppm() reports from
-    // the PI loop's integrator, derived independently — so when that lands the
-    // two are a cross-check on each other, SIGN INCLUDED (the sign convention
-    // here is ours and has not been reconciled with upstream's yet).
+    // the PI loop's integrator, derived independently — and it HAS now landed
+    // (vendored at 79e3374f). Both are logged side by side so they check each
+    // other live, SIGN INCLUDED.
+    //
+    // Predicted to AGREE in sign. Upstream documents its value as positive when
+    // the Rx sample clock is faster than the Tx; a faster Rx clock needs more
+    // than SYM_LEN samples to cover one transmitted symbol, so nin runs above
+    // nominal and this integral is positive too. That is a DERIVATION, not a
+    // measurement — if the logged pair ever disagrees in sign, this comment is
+    // the thing that was wrong, not the data.
+    //
+    // They are not redundant. This one integrates the nin stream over the whole
+    // over and keeps its history; upstream's is the PI loop's own state, which
+    // resets on each acquisition and settles ~30 s after it. Disagreement
+    // localises the fault: ours wrong means our nin bookkeeping is off, theirs
+    // wrong means the timing loop is not tracking what we think it is.
     //
     // Needs a few seconds of sync to mean anything; returns 0 before that.
     double clockOffsetPpm() const;
