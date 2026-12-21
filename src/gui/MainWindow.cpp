@@ -9,6 +9,9 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "MainWindow.h"
+#ifdef AETHER_ENABLE_RADE_V2
+#include "core/RadeV2Controller.h"
+#endif
 #include <utility>
 #include "core/AppActivity.h"
 #include "core/backends/AutoRfGainControl.h"
@@ -2746,7 +2749,10 @@ MainWindow::~MainWindow()
     }
 
 #ifdef AETHER_ENABLE_RADE_V2
-    teardownRadeV2Waveform();
+    if (m_radeV2) {
+        m_radeV2->teardown();
+        m_radeV2.reset();  // before the RadioModel it refers to
+    }
 #endif
 #ifdef HAVE_RADE
     if (m_radeSliceId >= 0)
@@ -4581,7 +4587,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
     // stranded — so unlike V1 this is tidiness rather than a rescue. Do it
     // anyway: leaving a registration behind for the radio to garbage-collect
     // is not a habit worth forming.
-    teardownRadeV2Waveform();
+    if (m_radeV2) { m_radeV2->teardown(); }
 #endif
 #ifdef HAVE_RADE
     // Deactivate RADE before disconnecting so the mute-restore command
