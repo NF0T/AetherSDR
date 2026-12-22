@@ -42,7 +42,7 @@ namespace AetherSDR {
 Q_LOGGING_CATEGORY(lcRadeV2Codec, "aether.radev2.codec")
 
 // Symbol-timing telemetry. A SEPARATE category on purpose, not folded into
-// "aether.radev2.rx": that one carries the per-packet VITA sequence check, which
+// "aether.flex.waveform.rx": that one carries the per-packet VITA sequence check, which
 // on a reordering path emitted ~70 lines a SECOND (479 in a 7 s burst on
 // 2026-11-04). Anyone enabling timing telemetry for a QSO needs it to still be
 // readable afterwards, so the high-rate data plane and the event-rate timing
