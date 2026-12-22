@@ -1914,7 +1914,7 @@ void MainWindow::wireRadioModel()
             if (!m_audio->isTxStreaming()) {
                 audioStartTx(m_radioModel.radioAddress(), 4991);
             }
-        } else if (m_audio->isTxStreaming()) {
+        } else if (m_audio->isTxStreaming() && !radeV2NeedsMicCapture()) {
             audioStopTx();
         }
         qDebug() << "MainWindow: remote audio TX stream ID set to" << Qt::hex << streamId;
@@ -1956,7 +1956,7 @@ void MainWindow::wireRadioModel()
                                                 m_audio->hasAnyTxStream())) {
                 audioStartTx(m_radioModel.radioAddress(), 4991);
             }
-        } else {
+        } else if (!radeV2NeedsMicCapture()) {
             audioStopTx();
         }
         // PooDoo Audio readiness indicator — turn the chain widget's
